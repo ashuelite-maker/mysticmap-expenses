@@ -1,31 +1,31 @@
-const { db } = require('./db');
+const { one, tx } = require('./db');
 
 // Pick the most specific active rule that matches department, category and base amount.
-function findRule(expense, submitter) {
-  const rules = db.prepare(`SELECT * FROM approval_rules WHERE active = 1
-      AND (department_id IS NULL OR department_id = ?)
-      AND (category IS NULL OR category = ?)
-      AND min_amount <= ? AND (max_amount IS NULL OR ? < max_amount)
-    ORDER BY (department_id IS NOT NULL) + (category IS NOT NULL) DESC, priority ASC, min_amount DESC`)
-    .all(submitter.department_id, expense.category, expense.base_amount, expense.base_amount);
+async function findRule(run, expense, submitter) {
+  const rules = await run(`SELECT * FROM approval_rules WHERE active
+      AND (department_id IS NULL OR department_id = $1)
+      AND (category IS NULL OR category = $2)
+      AND min_amount <= $3 AND (max_amount IS NULL OR $3 < max_amount)
+    ORDER BY (department_id IS NOT NULL)::int + (category IS NOT NULL)::int DESC, priority ASC, min_amount DESC`,
+  [submitter.department_id, expense.category, expense.base_amount]);
   return rules[0] || null;
 }
 
-function roleHasOtherUser(role, excludeId) {
-  return !!db.prepare('SELECT 1 FROM users WHERE role = ? AND active = 1 AND id != ? LIMIT 1').get(role, excludeId);
+async function roleHasOtherUser(run, role, excludeId) {
+  return (await run('SELECT 1 FROM users WHERE role = $1 AND active AND id <> $2 LIMIT 1', [role, excludeId])).length > 0;
 }
 
 // Resolve rule steps into concrete approval rows for this submitter.
-function buildChain(rule, submitter) {
+async function buildChain(run, rule, submitter) {
   const steps = rule
-    ? db.prepare('SELECT * FROM approval_rule_steps WHERE rule_id = ? ORDER BY step_order').all(rule.id)
+    ? await run('SELECT * FROM approval_rule_steps WHERE rule_id = $1 ORDER BY step_order', [rule.id])
     : [{ approver_type: 'manager' }];
   const chain = [];
   const adminStep = () => ({ approver_type: 'role', approver_role: 'admin', approver_user_id: null });
   for (const s of steps) {
     let row;
     if (s.approver_type === 'manager') {
-      const mgr = submitter.manager_id && db.prepare('SELECT id, active FROM users WHERE id = ?').get(submitter.manager_id);
+      const mgr = submitter.manager_id ? (await run('SELECT id, active FROM users WHERE id = $1', [submitter.manager_id]))[0] : null;
       row = mgr && mgr.active && mgr.id !== submitter.id
         ? { approver_type: 'manager', approver_role: null, approver_user_id: mgr.id }
         : adminStep();
@@ -33,7 +33,7 @@ function buildChain(rule, submitter) {
       if (!s.approver_user_id || s.approver_user_id === submitter.id) continue;
       row = { approver_type: 'user', approver_role: null, approver_user_id: s.approver_user_id };
     } else {
-      row = roleHasOtherUser(s.approver_role, submitter.id)
+      row = (await roleHasOtherUser(run, s.approver_role, submitter.id))
         ? { approver_type: 'role', approver_role: s.approver_role, approver_user_id: null }
         : adminStep();
     }
@@ -46,15 +46,18 @@ function buildChain(rule, submitter) {
   return chain;
 }
 
-function startApproval(expense, submitter) {
-  const rule = findRule(expense, submitter);
-  const chain = buildChain(rule, submitter);
-  db.prepare('DELETE FROM expense_approvals WHERE expense_id = ?').run(expense.id);
-  const ins = db.prepare(`INSERT INTO expense_approvals (expense_id, step_order, approver_type, approver_role, approver_user_id, status)
-    VALUES (?, ?, ?, ?, ?, ?)`);
-  chain.forEach((c, i) => ins.run(expense.id, i + 1, c.approver_type, c.approver_role, c.approver_user_id, i === 0 ? 'pending' : 'waiting'));
-  db.prepare(`UPDATE expenses SET status = 'pending', rule_id = ?, submitted_at = datetime('now'), decided_at = NULL, updated_at = datetime('now') WHERE id = ?`)
-    .run(rule ? rule.id : null, expense.id);
+// Must be called inside a transaction (run = transaction query function)
+async function startApproval(run, expense, submitter) {
+  const rule = await findRule(run, expense, submitter);
+  const chain = await buildChain(run, rule, submitter);
+  await run('DELETE FROM expense_approvals WHERE expense_id = $1', [expense.id]);
+  for (let i = 0; i < chain.length; i++) {
+    const c = chain[i];
+    await run(`INSERT INTO expense_approvals (expense_id, step_order, approver_type, approver_role, approver_user_id, status)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [expense.id, i + 1, c.approver_type, c.approver_role, c.approver_user_id, i === 0 ? 'pending' : 'waiting']);
+  }
+  await run(`UPDATE expenses SET status = 'pending', rule_id = $1, submitted_at = now(), decided_at = NULL, updated_at = now() WHERE id = $2`,
+    [rule ? rule.id : null, expense.id]);
   return { rule, chain };
 }
 
@@ -66,44 +69,40 @@ function canAct(user, step, expense) {
   return step.approver_user_id === user.id;
 }
 
-function pendingStepFor(expenseId) {
-  return db.prepare("SELECT * FROM expense_approvals WHERE expense_id = ? AND status = 'pending'").get(expenseId);
-}
+const pendingStepFor = (expenseId) => one("SELECT * FROM expense_approvals WHERE expense_id = $1 AND status = 'pending'", [expenseId]);
 
-function decide(user, expense, decision, comment) {
-  const step = pendingStepFor(expense.id);
-  if (!canAct(user, step, expense)) throw Object.assign(new Error('You cannot act on this expense'), { status: 403 });
+async function decide(user, expense, decision, comment) {
   if (decision === 'reject' && !comment) throw Object.assign(new Error('Please add a reason for rejecting'), { status: 400 });
-
-  db.transaction(() => {
-    db.prepare(`UPDATE expense_approvals SET status = ?, acted_by = ?, acted_at = datetime('now'), comment = ? WHERE id = ?`)
-      .run(decision === 'approve' ? 'approved' : 'rejected', user.id, comment || null, step.id);
+  await tx(async (run) => {
+    // Lock the current step so two approvers clicking at once can't both act
+    const step = (await run("SELECT * FROM expense_approvals WHERE expense_id = $1 AND status = 'pending' FOR UPDATE", [expense.id]))[0];
+    if (!canAct(user, step, expense)) throw Object.assign(new Error('You cannot act on this expense'), { status: 403 });
+    await run('UPDATE expense_approvals SET status = $1, acted_by = $2, acted_at = now(), comment = $3 WHERE id = $4',
+      [decision === 'approve' ? 'approved' : 'rejected', user.id, comment || null, step.id]);
     if (decision === 'reject') {
-      db.prepare("UPDATE expense_approvals SET status = 'skipped' WHERE expense_id = ? AND status = 'waiting'").run(expense.id);
-      db.prepare("UPDATE expenses SET status = 'rejected', decided_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(expense.id);
+      await run("UPDATE expense_approvals SET status = 'skipped' WHERE expense_id = $1 AND status = 'waiting'", [expense.id]);
+      await run("UPDATE expenses SET status = 'rejected', decided_at = now(), updated_at = now() WHERE id = $1", [expense.id]);
     } else {
-      const next = db.prepare("SELECT * FROM expense_approvals WHERE expense_id = ? AND status = 'waiting' ORDER BY step_order LIMIT 1").get(expense.id);
-      if (next) {
-        db.prepare("UPDATE expense_approvals SET status = 'pending' WHERE id = ?").run(next.id);
-      } else {
-        db.prepare("UPDATE expenses SET status = 'approved', decided_at = datetime('now'), updated_at = datetime('now') WHERE id = ?").run(expense.id);
-      }
+      const next = (await run("SELECT * FROM expense_approvals WHERE expense_id = $1 AND status = 'waiting' ORDER BY step_order LIMIT 1", [expense.id]))[0];
+      if (next) await run("UPDATE expense_approvals SET status = 'pending' WHERE id = $1", [next.id]);
+      else await run("UPDATE expenses SET status = 'approved', decided_at = now(), updated_at = now() WHERE id = $1", [expense.id]);
     }
-    db.prepare('INSERT INTO audit_log (expense_id, user_id, action, detail) VALUES (?, ?, ?, ?)')
-      .run(expense.id, user.id, decision === 'approve' ? 'approved' : 'rejected', `Step ${step.step_order}${comment ? ': ' + comment : ''}`);
-  })();
+    await run('INSERT INTO audit_log (expense_id, user_id, action, detail) VALUES ($1, $2, $3, $4)',
+      [expense.id, user.id, decision === 'approve' ? 'approved' : 'rejected', `Step ${step.step_order}${comment ? ': ' + comment : ''}`]);
+  });
 }
 
-// SQL fragment + params selecting expenses whose current step this user can act on
+// SQL fragment + params selecting expenses whose current step this user can act on.
+// Placeholders start at $1; callers must not add params before these.
 function pendingForUserClause(user, scope) {
   if (user.role === 'admin' && scope === 'all') {
-    return { sql: `a.status = 'pending' AND e.user_id != ?`, params: [user.id] };
+    return { sql: `a.status = 'pending' AND e.user_id <> $1`, params: [user.id] };
   }
   return {
-    sql: `a.status = 'pending' AND e.user_id != ? AND (
-      (a.approver_type IN ('manager','user') AND a.approver_user_id = ?) OR (a.approver_type = 'role' AND a.approver_role = ?))`,
-    params: [user.id, user.id, user.role],
+    sql: `a.status = 'pending' AND e.user_id <> $1 AND (
+      (a.approver_type IN ('manager','user') AND a.approver_user_id = $1) OR (a.approver_type = 'role' AND a.approver_role = $2))`,
+    params: [user.id, user.role],
   };
 }
 
-module.exports = { findRule, buildChain, startApproval, decide, canAct, pendingStepFor, pendingForUserClause };
+module.exports = { startApproval, decide, canAct, pendingStepFor, pendingForUserClause };

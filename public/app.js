@@ -21,8 +21,10 @@
     } catch { return `${currency} ${Number(amount).toFixed(2)}`; }
   }
   const fmtRate = (r) => (r === null || r === undefined ? '—' : Number(r) >= 1 ? Number(r).toFixed(4) : Number(r).toPrecision(4));
-  const fmtDate = (d) => (d ? new Date(d.length === 10 ? d + 'T00:00:00' : d.replace(' ', 'T') + 'Z').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
-  const fmtDateTime = (d) => (d ? new Date(d.replace(' ', 'T') + 'Z').toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—');
+  // Dates: 'YYYY-MM-DD' (bill date, shown as-is) or ISO timestamps from the server
+  const toDate = (d) => new Date(/^\d{4}-\d{2}-\d{2}$/.test(d) ? d + 'T00:00:00' : d);
+  const fmtDate = (d) => (d ? toDate(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
+  const fmtDateTime = (d) => (d ? toDate(d).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—');
   const pill = (s) => `<span class="pill ${esc(s)}">${esc(s)}</span>`;
   const roleLabel = (r) => ({ employee: 'Employee', manager: 'Manager', finance: 'Finance', admin: 'Admin' }[r] || r);
 

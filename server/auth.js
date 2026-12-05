@@ -1,22 +1,22 @@
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const jwt = require('jsonwebtoken');
-const { db, DATA_DIR } = require('./db');
+const { one, getSetting, setSetting } = require('./db');
 
-// Use JWT_SECRET from the environment; otherwise generate one and keep it in the data folder
-function loadSecret() {
-  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
-  const file = path.join(DATA_DIR, '.jwt_secret');
-  if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim();
-  const s = crypto.randomBytes(48).toString('hex');
-  fs.writeFileSync(file, s, { mode: 0o600 });
-  return s;
+// JWT_SECRET from the environment, otherwise one generated once and kept in the database
+// (so sign-ins survive restarts on hosts without a permanent disk).
+let secret = process.env.JWT_SECRET || null;
+async function getSecret() {
+  if (secret) return secret;
+  secret = await getSetting('jwt_secret');
+  if (!secret) {
+    secret = crypto.randomBytes(48).toString('hex');
+    await setSetting('jwt_secret', secret);
+  }
+  return secret;
 }
-const SECRET = loadSecret();
 
-function sign(user) {
-  return jwt.sign({ uid: user.id }, SECRET, { expiresIn: '7d' });
+async function sign(user) {
+  return jwt.sign({ uid: user.id }, await getSecret(), { expiresIn: '7d' });
 }
 
 function publicUser(u) {
@@ -31,19 +31,20 @@ function publicUser(u) {
 const USER_SELECT = `SELECT u.*, d.name AS department, m.name AS manager
   FROM users u LEFT JOIN departments d ON d.id = u.department_id LEFT JOIN users m ON m.id = u.manager_id`;
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Not signed in' });
+  let uid;
   try {
-    const { uid } = jwt.verify(token, SECRET);
-    const user = db.prepare(`${USER_SELECT} WHERE u.id = ?`).get(uid);
-    if (!user || !user.active) return res.status(401).json({ error: 'Account disabled or missing' });
-    req.user = user;
-    next();
+    ({ uid } = jwt.verify(token, await getSecret()));
   } catch {
-    res.status(401).json({ error: 'Session expired, please sign in again' });
+    return res.status(401).json({ error: 'Session expired, please sign in again' });
   }
+  const user = await one(`${USER_SELECT} WHERE u.id = $1`, [uid]);
+  if (!user || !user.active) return res.status(401).json({ error: 'Account disabled or missing' });
+  req.user = user;
+  next();
 }
 
 const requireRole = (...roles) => (req, res, next) =>

@@ -1,24 +1,25 @@
-# One-click deploy on Render: New > Blueprint > pick this repo.
+# Free deploy on Render: New > Blueprint > pick this repo.
+# Data (including receipt photos) lives in a free Neon Postgres database, so no paid disk is needed.
 services:
   - type: web
     name: mysticmap-expenses
-    runtime: docker
-    plan: starter            # a paid plan is needed for a persistent disk
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server/index.js
     healthCheckPath: /manifest.webmanifest
-    disk:
-      name: expenses-data
-      mountPath: /data
-      sizeGB: 5
     envVars:
-      - key: DATA_DIR
-        value: /data
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false          # paste the Neon connection string when Render asks
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
       - key: COMPANY_NAME
         value: MysticMap
       - key: BASE_CURRENCY
         value: INR
-      - key: JWT_SECRET
-        generateValue: true
-      - key: ADMIN_EMAIL
-        sync: false          # Render asks for this on first deploy
-      - key: ADMIN_PASSWORD
-        sync: false

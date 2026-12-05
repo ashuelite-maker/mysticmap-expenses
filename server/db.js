@@ -1,102 +1,113 @@
+// Database layer: PostgreSQL everywhere.
+// - DATABASE_URL set (e.g. a free Neon database): uses a normal Postgres connection.
+// - DATABASE_URL not set: uses PGlite, an embedded Postgres that stores its files in DATA_DIR. Good for local use.
 const path = require('path');
 const fs = require('fs');
-const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const DB_FILE = process.env.DB_FILE || path.join(DATA_DIR, 'expenses.db');
 
-const db = new Database(DB_FILE);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+let driver; // { query(sql, params) -> rows, tx(fn) }
 
-db.exec(`
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
+async function connect() {
+  if (process.env.DATABASE_URL) {
+    const { Pool, types } = require('pg');
+    types.setTypeParser(20, (v) => Number(v)); // int8 -> number
+    types.setTypeParser(1700, (v) => Number(v)); // numeric -> number
+    const url = process.env.DATABASE_URL;
+    const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
+    const pool = new Pool({ connectionString: url, max: 5, ssl: local || /sslmode=disable/.test(url) ? false : { rejectUnauthorized: false } });
+    pool.on('error', (e) => console.error('[db] idle client error', e.message));
+    const run = (c) => async (sql, params = []) => (await c.query(sql, params)).rows;
+    driver = {
+      kind: 'postgres',
+      query: run(pool),
+      exec: (sql) => pool.query(sql),
+      async tx(fn) {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const out = await fn(run(client));
+          await client.query('COMMIT');
+          return out;
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw e;
+        } finally { client.release(); }
+      },
+      close: () => pool.end(),
+    };
+  } else {
+    const { PGlite } = require('@electric-sql/pglite');
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const pg = new PGlite(path.join(DATA_DIR, 'pgdata'));
+    await pg.waitReady;
+    const fix = (rows) => rows.map((r) => {
+      for (const k of Object.keys(r)) if (typeof r[k] === 'bigint') r[k] = Number(r[k]);
+      return r;
+    });
+    const run = (c) => async (sql, params = []) => fix((await c.query(sql, params)).rows);
+    let chain = Promise.resolve(); // PGlite is single-connection: serialise transactions
+    driver = {
+      kind: 'pglite',
+      query: run(pg),
+      exec: (sql) => pg.exec(sql),
+      tx(fn) {
+        const p = chain.then(() => pg.transaction((t) => fn(run(t))));
+        chain = p.catch(() => {});
+        return p;
+      },
+      close: () => pg.close(),
+    };
+  }
+}
 
-CREATE TABLE IF NOT EXISTS departments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE
-);
+const q = (sql, params) => driver.query(sql, params);
+const one = async (sql, params) => (await driver.query(sql, params))[0];
+const tx = (fn) => driver.tx(fn);
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS departments (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  email TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('employee','manager','finance','admin')),
   department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
   manager_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users (lower(email));
 
-CREATE TABLE IF NOT EXISTS categories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  active INTEGER NOT NULL DEFAULT 1
-);
+CREATE TABLE IF NOT EXISTS categories (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, active BOOLEAN NOT NULL DEFAULT TRUE);
 
 -- rate_to_base: how many units of the base currency 1 unit of this currency is worth
 CREATE TABLE IF NOT EXISTS fx_rates (
   currency TEXT PRIMARY KEY,
-  rate_to_base REAL NOT NULL,
+  rate_to_base DOUBLE PRECISION NOT NULL,
   source TEXT NOT NULL DEFAULT 'manual',
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
-CREATE TABLE IF NOT EXISTS expenses (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id),
-  title TEXT NOT NULL,
-  category TEXT,
-  merchant TEXT,
-  expense_date TEXT NOT NULL,
-  currency TEXT NOT NULL,
-  amount REAL NOT NULL,
-  exchange_rate REAL NOT NULL,
-  base_currency TEXT NOT NULL,
-  base_amount REAL NOT NULL,
-  notes TEXT,
-  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','pending','approved','rejected','paid')),
-  rule_id INTEGER REFERENCES approval_rules(id) ON DELETE SET NULL,
-  submitted_at TEXT,
-  decided_at TEXT,
-  paid_at TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id);
-CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses(status);
-
-CREATE TABLE IF NOT EXISTS receipts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
-  original_name TEXT,
-  mime TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  data BLOB NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS idx_receipts_expense ON receipts(expense_id);
 
 -- Approval matrix: a rule matches on department / category / amount range (in base currency)
 CREATE TABLE IF NOT EXISTS approval_rules (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   department_id INTEGER REFERENCES departments(id) ON DELETE CASCADE,
   category TEXT,
-  min_amount REAL NOT NULL DEFAULT 0,
-  max_amount REAL,
+  min_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  max_amount DOUBLE PRECISION,
   priority INTEGER NOT NULL DEFAULT 100,
-  active INTEGER NOT NULL DEFAULT 1
+  active BOOLEAN NOT NULL DEFAULT TRUE
 );
 
 CREATE TABLE IF NOT EXISTS approval_rule_steps (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   rule_id INTEGER NOT NULL REFERENCES approval_rules(id) ON DELETE CASCADE,
   step_order INTEGER NOT NULL,
   approver_type TEXT NOT NULL CHECK (approver_type IN ('manager','role','user')),
@@ -104,9 +115,45 @@ CREATE TABLE IF NOT EXISTS approval_rule_steps (
   approver_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS expenses (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  title TEXT NOT NULL,
+  category TEXT,
+  merchant TEXT,
+  expense_date TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  exchange_rate DOUBLE PRECISION NOT NULL,
+  base_currency TEXT NOT NULL,
+  base_amount DOUBLE PRECISION NOT NULL,
+  notes TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','pending','approved','rejected','paid')),
+  rule_id INTEGER REFERENCES approval_rules(id) ON DELETE SET NULL,
+  submitted_at TIMESTAMPTZ,
+  decided_at TIMESTAMPTZ,
+  paid_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id);
+CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses(status);
+
+-- Receipt images and PDFs are stored in the database itself
+CREATE TABLE IF NOT EXISTS receipts (
+  id SERIAL PRIMARY KEY,
+  expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+  original_name TEXT,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_expense ON receipts(expense_id);
+
 -- Per-expense approval chain, snapshotted from the matching rule at submit time
 CREATE TABLE IF NOT EXISTS expense_approvals (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
   step_order INTEGER NOT NULL,
   approver_type TEXT NOT NULL,
@@ -114,81 +161,94 @@ CREATE TABLE IF NOT EXISTS expense_approvals (
   approver_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
   status TEXT NOT NULL CHECK (status IN ('waiting','pending','approved','rejected','skipped')),
   acted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-  acted_at TEXT,
+  acted_at TIMESTAMPTZ,
   comment TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_expense ON expense_approvals(expense_id);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON expense_approvals(status);
 
 CREATE TABLE IF NOT EXISTS audit_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   expense_id INTEGER REFERENCES expenses(id) ON DELETE CASCADE,
   user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
   action TEXT NOT NULL,
   detail TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-`);
+`;
 
-function getSetting(key, fallback = null) {
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+// Small in-memory cache for settings, which are read on most requests
+const settingsCache = new Map();
+async function getSetting(key, fallback = null, run = q) {
+  if (settingsCache.has(key)) return settingsCache.get(key);
+  const row = (await run('SELECT value FROM settings WHERE key = $1', [key]))[0];
+  if (row) settingsCache.set(key, row.value);
   return row ? row.value : fallback;
 }
-function setSetting(key, value) {
-  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, String(value));
+async function setSetting(key, value, run = q) {
+  await run('INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [key, String(value)]);
+  settingsCache.set(key, String(value));
 }
 
-function seed() {
-  const userCount = db.prepare('SELECT COUNT(*) c FROM users').get().c;
-  if (userCount > 0) return;
+async function seed() {
+  const { c } = await one('SELECT COUNT(*)::int AS c FROM users');
+  if (c > 0) return;
+  await tx(async (run) => {
+    await setSetting('company_name', process.env.COMPANY_NAME || 'MysticMap', run);
+    await setSetting('base_currency', process.env.BASE_CURRENCY || 'INR', run);
+    await setSetting('enabled_currencies', 'INR,USD,EUR,GBP,AED,SGD,AUD,CAD,JPY,CHF,THB,MYR', run);
 
-  const tx = db.transaction(() => {
-    setSetting('company_name', process.env.COMPANY_NAME || 'MysticMap');
-    setSetting('base_currency', process.env.BASE_CURRENCY || 'INR');
-    setSetting('enabled_currencies', 'INR,USD,EUR,GBP,AED,SGD,AUD,CAD,JPY,CHF,THB,MYR');
-    setSetting('max_receipt_mb', '10');
-
-    for (const c of ['Travel', 'Meals', 'Accommodation', 'Local Conveyance', 'Office Supplies', 'Software', 'Client Entertainment', 'Training', 'Other']) {
-      db.prepare('INSERT OR IGNORE INTO categories (name) VALUES (?)').run(c);
+    for (const name of ['Travel', 'Meals', 'Accommodation', 'Local Conveyance', 'Office Supplies', 'Software', 'Client Entertainment', 'Training', 'Other']) {
+      await run('INSERT INTO categories (name) VALUES ($1) ON CONFLICT DO NOTHING', [name]);
     }
-    const deptIds = {};
+    const dept = {};
     for (const d of ['Engineering', 'Sales', 'Operations', 'Finance']) {
-      deptIds[d] = db.prepare('INSERT INTO departments (name) VALUES (?)').run(d).lastInsertRowid;
+      dept[d] = (await run('INSERT INTO departments (name) VALUES ($1) RETURNING id', [d]))[0].id;
     }
 
     // Fallback rates (1 unit = X INR). Replaced by live rates when the server can reach the FX API.
     const rates = { INR: 1, USD: 84.5, EUR: 89.0, GBP: 107.0, AED: 23.0, SGD: 63.0, AUD: 55.0, CAD: 60.0, JPY: 0.56, CHF: 96.0, THB: 2.45, MYR: 19.0 };
     for (const [cur, r] of Object.entries(rates)) {
-      db.prepare("INSERT INTO fx_rates (currency, rate_to_base, source) VALUES (?, ?, 'seed')").run(cur, r);
+      await run("INSERT INTO fx_rates (currency, rate_to_base, source) VALUES ($1, $2, 'seed') ON CONFLICT DO NOTHING", [cur, r]);
     }
 
-    const adminEmail = process.env.ADMIN_EMAIL || 'admin@mysticmap.com';
+    const adminEmail = (process.env.ADMIN_EMAIL || 'admin@mysticmap.com').toLowerCase();
     const adminPass = process.env.ADMIN_PASSWORD || 'ChangeMe123!';
-    const adminId = db.prepare(`INSERT INTO users (name, email, password_hash, role, department_id) VALUES (?, ?, ?, 'admin', ?)`)
-      .run('Administrator', adminEmail, bcrypt.hashSync(adminPass, 10), deptIds.Finance).lastInsertRowid;
+    const adminId = (await run(`INSERT INTO users (name, email, password_hash, role, department_id) VALUES ($1, $2, $3, 'admin', $4) RETURNING id`,
+      ['Administrator', adminEmail, bcrypt.hashSync(adminPass, 10), dept.Finance]))[0].id;
 
     // Default approval matrix (amounts in base currency)
-    const addRule = (name, min, max, steps, priority = 100) => {
-      const id = db.prepare('INSERT INTO approval_rules (name, min_amount, max_amount, priority) VALUES (?, ?, ?, ?)').run(name, min, max, priority).lastInsertRowid;
-      steps.forEach((s, i) => db.prepare('INSERT INTO approval_rule_steps (rule_id, step_order, approver_type, approver_role, approver_user_id) VALUES (?, ?, ?, ?, ?)')
-        .run(id, i + 1, s.type, s.role || null, s.user || null));
+    const addRule = async (name, min, max, steps) => {
+      const id = (await run('INSERT INTO approval_rules (name, min_amount, max_amount) VALUES ($1, $2, $3) RETURNING id', [name, min, max]))[0].id;
+      for (let i = 0; i < steps.length; i++) {
+        await run('INSERT INTO approval_rule_steps (rule_id, step_order, approver_type, approver_role) VALUES ($1, $2, $3, $4)', [id, i + 1, steps[i].type, steps[i].role || null]);
+      }
     };
-    addRule('Up to 10,000', 0, 10000, [{ type: 'manager' }]);
-    addRule('10,000 to 50,000', 10000, 50000, [{ type: 'manager' }, { type: 'role', role: 'finance' }]);
-    addRule('Above 50,000', 50000, null, [{ type: 'manager' }, { type: 'role', role: 'finance' }, { type: 'role', role: 'admin' }]);
+    await addRule('Up to 10,000', 0, 10000, [{ type: 'manager' }]);
+    await addRule('10,000 to 50,000', 10000, 50000, [{ type: 'manager' }, { type: 'role', role: 'finance' }]);
+    await addRule('Above 50,000', 50000, null, [{ type: 'manager' }, { type: 'role', role: 'finance' }, { type: 'role', role: 'admin' }]);
 
     if (process.env.SEED_DEMO === '1') {
       const pw = bcrypt.hashSync('Demo123!', 10);
-      const ins = db.prepare('INSERT INTO users (name, email, password_hash, role, department_id, manager_id) VALUES (?, ?, ?, ?, ?, ?)');
-      const fin = ins.run('Farah Finance', 'finance@mysticmap.com', pw, 'finance', deptIds.Finance, adminId).lastInsertRowid;
-      const mgr = ins.run('Maya Manager', 'manager@mysticmap.com', pw, 'manager', deptIds.Engineering, adminId).lastInsertRowid;
-      ins.run('Eli Employee', 'employee@mysticmap.com', pw, 'employee', deptIds.Engineering, mgr);
-      void fin;
+      const ins = async (...v) => (await run('INSERT INTO users (name, email, password_hash, role, department_id, manager_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id', v))[0].id;
+      await ins('Farah Finance', 'finance@mysticmap.com', pw, 'finance', dept.Finance, adminId);
+      const mgr = await ins('Maya Manager', 'manager@mysticmap.com', pw, 'manager', dept.Engineering, adminId);
+      await ins('Eli Employee', 'employee@mysticmap.com', pw, 'employee', dept.Engineering, mgr);
     }
   });
-  tx();
 }
-seed();
 
-module.exports = { db, getSetting, setSetting, DATA_DIR };
+let readyPromise;
+function ready() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await connect();
+      await driver.exec(SCHEMA);
+      await seed();
+      console.log(`[db] connected (${driver.kind})`);
+    })();
+  }
+  return readyPromise;
+}
+
+module.exports = { ready, q, one, tx, getSetting, setSetting, DATA_DIR, close: () => driver && driver.close() };

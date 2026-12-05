@@ -10,10 +10,11 @@ process.env.DATA_DIR = tmp;
 process.env.SEED_DEMO = '1';
 process.env.ADMIN_PASSWORD = 'AdminPass123';
 const app = require('../server/index');
+const db = require('../server/db');
 
 let server, base;
 before(() => new Promise((r) => { server = app.listen(0, () => { base = `http://127.0.0.1:${server.address().port}/api`; r(); }); }));
-after(() => { server.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+after(async () => { server.close(); await db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 
 async function call(token, p, opts = {}) {
   const headers = { ...(token ? { Authorization: 'Bearer ' + token } : {}) };
