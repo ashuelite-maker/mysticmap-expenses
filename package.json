@@ -1,0 +1,24 @@
+{
+  "name": "mysticmap-expenses",
+  "version": "1.0.0",
+  "description": "MysticMap expense submission app",
+  "main": "server/index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
