@@ -1,0 +1,24 @@
+# One-click deploy on Render: New > Blueprint > pick this repo.
+services:
+  - type: web
+    name: mysticmap-expenses
+    runtime: docker
+    plan: starter            # a paid plan is needed for a persistent disk
+    healthCheckPath: /manifest.webmanifest
+    disk:
+      name: expenses-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: COMPANY_NAME
+        value: MysticMap
+      - key: BASE_CURRENCY
+        value: INR
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false          # Render asks for this on first deploy
+      - key: ADMIN_PASSWORD
+        sync: false
