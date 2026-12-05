@@ -52,7 +52,7 @@ docker compose up -d --build
 
 Put Caddy or nginx in front for HTTPS.
 
-**Render (easiest):** in Render choose *New → Blueprint*, pick this repo, and enter the admin email and password when asked. `render.yaml` sets up HTTPS, a 5 GB persistent disk at `/data` and a random `JWT_SECRET`. The Starter plan (about $7/month plus disk) is needed because free instances have no persistent disk.
+**Render (easiest):** in Render choose *New → Blueprint*, pick this repo, and enter the admin email and password when asked. `render.yaml` sets up HTTPS, a 5 GB persistent disk at `/data` and a random `JWT_SECRET`. It needs a paid instance type, because free instances have no persistent disk (see https://render.com/pricing).
 
 **Railway / Fly.io:** deploy from the GitHub repo with the Dockerfile, attach a persistent volume mounted at `/data`, and set the environment variables from `.env.example`.
 
