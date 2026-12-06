@@ -47,7 +47,15 @@
       "backgroundColor": "#ffffff"
     },
     "extra": {
-      "apiUrl": "https://mysticmap-expenses.onrender.com"
-    }
+      "apiUrl": "https://mysticmap-expenses.onrender.com",
+      "eas": {
+        "projectId": "3ba2411c-e7ab-4578-8d27-3aaec77545dc"
+      }
+    },
+    "platforms": [
+      "ios",
+      "android"
+    ],
+    "owner": "ashuelite"
   }
 }
