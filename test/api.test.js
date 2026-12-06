@@ -141,3 +141,21 @@ test('repeated wrong passwords lock that account only, and a later correct sign-
   await db.q("UPDATE login_attempts SET locked_until = now() - interval '1 second'");
   assert.equal((await call(null, '/auth/login', { body: { email: 'finance@mysticmap.com', password: 'Demo123!' } })).status, 200);
 });
+
+test('admin login can be reset by changing ADMIN_EMAIL / ADMIN_PASSWORD and restarting', async () => {
+  // Simulates the host restarting with new values: the same setup step runs on every start
+  process.env.ADMIN_EMAIL = 'owner@mysticmap.com';
+  process.env.ADMIN_PASSWORD = 'NewOwnerPass1';
+  await db.applyAdminFromEnv(db.q);
+  assert.equal((await call(null, '/auth/login', { body: { email: 'owner@mysticmap.com', password: 'NewOwnerPass1' } })).status, 200);
+  // A password changed in the app survives a restart with the same values
+  const t = await login('owner@mysticmap.com', 'NewOwnerPass1');
+  assert.equal((await call(t, '/me/password', { body: { current: 'NewOwnerPass1', next: 'ChosenInApp1' } })).status, 200);
+  await db.applyAdminFromEnv(db.q);
+  assert.equal((await call(null, '/auth/login', { body: { email: 'owner@mysticmap.com', password: 'ChosenInApp1' } })).status, 200);
+  // The original admin's password is reset when ADMIN_PASSWORD changes for that email
+  process.env.ADMIN_EMAIL = 'admin@mysticmap.com';
+  process.env.ADMIN_PASSWORD = 'Recovered123';
+  await db.applyAdminFromEnv(db.q);
+  assert.equal((await call(null, '/auth/login', { body: { email: 'admin@mysticmap.com', password: 'Recovered123' } })).status, 200);
+});
