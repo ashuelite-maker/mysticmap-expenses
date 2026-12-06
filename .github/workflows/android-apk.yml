@@ -1,12 +1,16 @@
 # Builds the Android app (APK) on GitHub's servers and publishes it as a download link:
 #   https://github.com/<owner>/<repo>/releases/download/android-latest/MysticMap-Expenses.apk
-# Runs automatically when the phone app changes on main, or by hand: Actions → Android APK → Run workflow.
+# Runs automatically when the phone app changes on main (pull requests only check that it builds), or by hand: Actions → Android APK → Run workflow.
 # No Expo account or secrets needed. The APK is signed with the standard test key, which is fine for
 # installing on your team's phones; Google Play builds use their own key (see mobile/README.md).
 name: Android APK
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/android-apk.yml'
   push:
     branches: [main]
     paths:
@@ -14,7 +18,7 @@ on:
       - '.github/workflows/android-apk.yml'
 
 concurrency:
-  group: android-apk
+  group: android-apk-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -73,6 +77,7 @@ jobs:
           path: MysticMap-Expenses.apk
 
       - name: Publish the download link
+        if: github.event_name != 'pull_request'
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
