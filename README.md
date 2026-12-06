@@ -59,6 +59,8 @@ Both have free plans, and this setup needs no paid disk because everything, incl
 
 The app creates its tables and the default approval matrix on first start.
 
+**Forgot the admin login?** In Render, open the service → **Environment**. `ADMIN_EMAIL` and `ADMIN_PASSWORD` show the admin account (click the eye icon to see the value). To set a new one, edit either value (or add them if missing), click **Save, rebuild, and deploy**, wait for *Live*, then sign in with the new values. The server resets that admin account whenever these values change. A password you change later inside the app is kept until you change these values again.
+
 **3. (Optional, recommended) Store bill files on Cloudflare R2**
 
 By default bill photos and PDFs are saved in the database, which is simplest. To keep the database small, put them in Cloudflare R2 instead. Its free plan includes 10 GB of storage and has no download fees.

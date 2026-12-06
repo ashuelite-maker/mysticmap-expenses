@@ -295,6 +295,29 @@ async function seed(run) {
   }
 }
 
+// ADMIN_EMAIL / ADMIN_PASSWORD from the host's settings: whenever they change, (re)set that admin account.
+// This is how to recover a forgotten admin password: put a new ADMIN_PASSWORD on Render and redeploy.
+// Changing your password in the app still sticks, because the account is only reset when these values change.
+async function applyAdminFromEnv(run) {
+  const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const pass = String(process.env.ADMIN_PASSWORD || '');
+  if (!email || !pass) return;
+  const crypto = require('crypto');
+  const fingerprint = crypto.createHash('sha256').update(`${email}\n${pass}`).digest('hex');
+  const last = (await run("SELECT value FROM settings WHERE key = 'admin_env_applied'"))[0];
+  if (last && last.value === fingerprint) return;
+  const hash = bcrypt.hashSync(pass, 10);
+  const existing = (await run('SELECT id FROM users WHERE lower(email) = $1', [email]))[0];
+  if (existing) {
+    await run("UPDATE users SET password_hash = $1, role = 'admin', active = TRUE WHERE id = $2", [hash, existing.id]);
+  } else {
+    await run("INSERT INTO users (name, email, password_hash, role) VALUES ('Administrator', $1, $2, 'admin')", [email, hash]);
+  }
+  await run(`INSERT INTO settings (key, value) VALUES ('admin_env_applied', $1)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [fingerprint]);
+  console.log(`[setup] admin account ${email} set from ADMIN_EMAIL / ADMIN_PASSWORD`);
+}
+
 let readyPromise;
 function ready() {
   if (!readyPromise) {
@@ -306,6 +329,7 @@ function ready() {
           await driver.setup(async (run, exec) => {
             await exec(SCHEMA);
             await seed(run);
+            await applyAdminFromEnv(run);
           });
           break;
         } catch (e) {
@@ -321,4 +345,4 @@ function ready() {
   return readyPromise;
 }
 
-module.exports = { ready, q, one, tx, getSetting, setSetting, DATA_DIR, close: () => driver && driver.close() };
+module.exports = { ready, q, one, tx, getSetting, setSetting, applyAdminFromEnv, DATA_DIR, close: () => driver && driver.close() };

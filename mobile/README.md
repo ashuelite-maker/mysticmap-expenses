@@ -22,6 +22,14 @@ Deploy the server first (see the main [README](../README.md): Render + Neon, bot
 
 People can also change the server address on the sign-in screen (*Change*), which is handy for testing against a server on your own computer.
 
+## Do it all from the browser (no installs on your computer)
+
+The repository has a ready-made GitHub Codespace: a computer in the browser with Node.js and everything installed. The free GitHub plan includes a monthly allowance of Codespace hours, which is plenty for this.
+
+1. On the repository page on GitHub, click **Code → Codespaces → Create codespace on main**. Wait for it to finish setting up (a few minutes the first time).
+2. In the terminal at the bottom, type the commands from the sections below (they run inside the Codespace). Start with `cd mobile`.
+3. When you are done, close the tab. Stop or delete the Codespace on github.com/codespaces so it doesn't use up your hours.
+
 ## 2. Try it on your phone (free, no developer accounts needed)
 
 Needs Node.js 20 or newer.
@@ -32,6 +40,8 @@ npm install
 npx expo start
 ```
 
+In a Codespace, use `npx expo start --tunnel` instead, so your phone can reach it over the internet.
+
 Install **Expo Go** from the App Store or Google Play, then scan the QR code shown in the terminal (iPhone: with the Camera app; Android: from Expo Go). The app opens inside Expo Go. Expo Go must support the app's Expo SDK version (58); the terminal warns you if it does not.
 
 To test against a server running on your computer, start it with `npm start` in the repo root, then on the sign-in screen tap *Change* and enter `http://<your-computer's-LAN-IP>:3000`.
@@ -40,13 +50,14 @@ To test against a server running on your computer, start it with `npm start` in 
 
 Builds run in Expo's cloud (EAS Build), so you do not need a Mac or Android Studio. Expo's free plan includes a limited number of builds each month, which is enough for this app.
 
-One-time setup:
+One-time setup (in the `mobile` folder, on your computer or in a Codespace):
 
 ```bash
-npm install -g eas-cli
-eas login                 # create a free account at expo.dev first
-eas init                  # links this folder to an Expo project (adds the project id to app.json)
+npx eas-cli@latest login      # your expo.dev username and password
+npx eas-cli@latest init       # creates the Expo project and adds its id to app.json
 ```
+
+The first Android build must be started this way, by hand, because it asks to create the app's signing key (answer **Yes**). Expo keeps that key safe for you; every later build reuses it. After `init`, commit the changed `app.json` (or send the project id to whoever maintains the repo). In the commands below, `eas` means `npx eas-cli@latest`.
 
 ### Android
 
