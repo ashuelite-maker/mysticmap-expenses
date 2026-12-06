@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS expenses (
 CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id);
 CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses(status);
 
--- Receipt images and PDFs are stored in the database itself
+-- Receipt images and PDFs: in the database (data), or in object storage (storage_key) when S3_BUCKET is set
 CREATE TABLE IF NOT EXISTS receipts (
   id SERIAL PRIMARY KEY,
   expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
@@ -150,6 +150,8 @@ CREATE TABLE IF NOT EXISTS receipts (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_receipts_expense ON receipts(expense_id);
+ALTER TABLE receipts ADD COLUMN IF NOT EXISTS storage_key TEXT;
+ALTER TABLE receipts ALTER COLUMN data DROP NOT NULL;
 
 -- Per-expense approval chain, snapshotted from the matching rule at submit time
 CREATE TABLE IF NOT EXISTS expense_approvals (
