@@ -49,7 +49,7 @@ Both have free plans, and this setup needs no paid disk because everything, incl
 
 **1. Create the database on Neon**
 1. Sign up at [neon.com](https://neon.com) and create a project (pick the region closest to you, e.g. Singapore or Mumbai).
-2. On the project dashboard, click **Connect** and copy the connection string. It looks like `postgresql://user:password@ep-xxxx.aws.neon.tech/neondb?sslmode=require`.
+2. On the project dashboard, click **Connect**, turn on **Connection pooling**, and copy the connection string. It looks like `postgresql://user:password@ep-xxxx-pooler.aws.neon.tech/neondb?sslmode=require` (note `-pooler` in the address).
 
 **2. Deploy the app on Render**
 1. Sign up at [render.com](https://render.com) with your GitHub account.
@@ -75,6 +75,26 @@ New bills then go to R2. Bills uploaded before that stay in the database and kee
 
 **Backups:** Neon keeps a short restore history. For your own copy, run `pg_dump "$DATABASE_URL" > backup.sql` from time to time.
 
+## Going to production (100+ people)
+
+The free setup above is for testing. The app is built so that moving to paid plans is a settings change, not a rewrite:
+
+- **Nothing is kept inside the server.** Sign-ins are tokens checked against the database, the sign-in lockout and settings live in the database, and bill files live in R2. So you can run two or more copies of the server side by side, and any copy can answer any request.
+- **Connection pooling.** Each server copy keeps up to `DB_POOL_MAX` (default 10) database connections, and Neon's pooled address shares them across copies.
+- **Indexes** cover the lists people open most: my expenses, approvals waiting for me, my past decisions and the finance view.
+- **Safe restarts.** Several copies can start at the same time (setup runs once under a database lock), and a copy finishes its requests before it shuts down.
+
+When testing is done:
+
+1. **Render:** in the service's **Settings**, change the instance type from *Free* to *Starter* or higher. Paid instances don't sleep, so the first open is instant. For extra headroom, set the instance count to 2 (any workspace) or turn on autoscaling (Pro workspace). Also change `plan: free` to `plan: starter` in `render.yaml` so the blueprint matches.
+2. **Neon:** upgrade to the *Launch* plan for more storage and compute, and turn off *scale to zero* so the database never sleeps. The connection string stays the same.
+3. **R2:** if you started without it, set it up now (step 3 above), then copy existing bills out of the database once with `npm run move-receipts` (run it on your computer with the same `DATABASE_URL` and `S3_*` values as Render). It is safe to run again.
+4. **Apps:** the phone apps only need the server address, which stays the same. If you add a custom domain on Render, update `apiUrl` in `mobile/app.json` and publish an app update.
+
+For about 100 people, one Starter instance with Neon Launch is plenty: an expense app sees a few requests per person per day, and the server handles hundreds of requests per second. Add a second instance if you want no downtime during deploys.
+
+Check current prices on [Render](https://render.com/pricing), [Neon](https://neon.com/pricing) and [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/).
+
 ### Other ways to host
 
 - **Docker (any server):** `cp .env.example .env`, edit it, then `docker compose up -d --build`. Put Caddy or nginx in front for HTTPS. Without `DATABASE_URL` it uses the built-in database kept in the Docker volume.
@@ -95,6 +115,7 @@ server/
   approvals.js    Approval matrix: rule matching and the approval chain
   fx.js           Exchange rates (live refresh plus stored rates)
   storage.js      Bill files: in the database, or in S3-compatible storage (Cloudflare R2)
+scripts/          move-receipts-to-storage.js: copy bills from the database to R2
   routes/         expenses, approvals and admin APIs
 public/           Web app (HTML/CSS/JS, no build step), service worker, icons
 test/             API tests (node --test)

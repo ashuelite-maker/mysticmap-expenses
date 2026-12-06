@@ -6,6 +6,7 @@ const { q, one, getSetting } = db;
 const { sign, requireAuth, publicUser, USER_SELECT } = require('./auth');
 const { getRate, startAutoRefresh, refreshIfStale } = require('./fx');
 const approvals = require('./approvals');
+const storage = require('./storage');
 
 const app = express();
 app.disable('x-powered-by');
@@ -28,20 +29,33 @@ const httpError = (status, message) => Object.assign(new Error(message), { statu
 app.get('/api/health', async (req, res) => { await one('SELECT 1'); res.json({ ok: true }); });
 
 // ---------- Auth ----------
-const attempts = new Map(); // simple in-memory login throttle per IP
+// Sign-in throttle, stored in the database so it holds across server instances.
+// Per account: 8 wrong passwords lock that email for 5 minutes. Per IP: 50, so one office network sharing an IP isn't locked out by one person.
+const LIMITS = { email: 8, ip: 50 };
+async function checkLocked(keys) {
+  const row = await one('SELECT 1 FROM login_attempts WHERE key = ANY($1) AND locked_until > now() LIMIT 1', [keys]);
+  if (row) throw httpError(429, 'Too many attempts. Try again in a few minutes.');
+}
+async function recordFailure(key, limit) {
+  await q(`INSERT INTO login_attempts (key, failures, updated_at) VALUES ($1, 1, now())
+    ON CONFLICT (key) DO UPDATE SET
+      failures = CASE WHEN login_attempts.updated_at < now() - interval '15 minutes' THEN 1 ELSE login_attempts.failures + 1 END,
+      updated_at = now()`, [key]);
+  await q(`UPDATE login_attempts SET locked_until = now() + interval '5 minutes', failures = 0 WHERE key = $1 AND failures >= $2`, [key, limit]);
+}
+
 app.post('/api/auth/login', async (req, res) => {
-  const key = req.ip;
-  const a = attempts.get(key) || { n: 0, until: 0 };
-  if (a.until > Date.now()) throw httpError(429, 'Too many attempts. Try again in a few minutes.');
   const email = String(req.body.email || '').trim().toLowerCase();
+  const keys = { email: `email:${email}`, ip: `ip:${req.ip}` };
+  await checkLocked([keys.email, keys.ip]);
   const user = await one(`${USER_SELECT} WHERE lower(u.email) = $1`, [email]);
   if (!user || !user.active || !bcrypt.compareSync(String(req.body.password || ''), user.password_hash)) {
-    a.n += 1;
-    if (a.n >= 8) { a.until = Date.now() + 5 * 60 * 1000; a.n = 0; }
-    attempts.set(key, a);
+    await recordFailure(keys.email, LIMITS.email);
+    await recordFailure(keys.ip, LIMITS.ip);
     throw httpError(401, 'Wrong email or password');
   }
-  attempts.delete(key);
+  await q('DELETE FROM login_attempts WHERE key = $1', [keys.email]);
+  if (Math.random() < 0.01) q("DELETE FROM login_attempts WHERE updated_at < now() - interval '1 day'").catch(() => {});
   res.json({ token: await sign(user), user: publicUser(user) });
 });
 
@@ -113,8 +127,18 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 const PORT = Number(process.env.PORT || 3000);
 if (require.main === module) {
   db.ready().then(async () => {
-    app.listen(PORT, () => console.log(`MysticMap Expenses running on http://localhost:${PORT}`));
+    const server = app.listen(PORT, () => console.log(`MysticMap Expenses running on http://localhost:${PORT}`));
     if (process.env.FX_AUTO_REFRESH !== '0') startAutoRefresh();
+    if (process.env.DATABASE_URL && !storage.enabled()) {
+      console.warn('[storage] S3_BUCKET is not set: bill files are stored in the database. Set up Cloudflare R2 for production (see README).');
+    }
+    // Finish requests in flight before exiting when the host restarts or scales down this instance
+    const stop = () => {
+      server.close(() => db.close().finally(() => process.exit(0)));
+      setTimeout(() => process.exit(0), 10000).unref();
+    };
+    process.on('SIGTERM', stop);
+    process.on('SIGINT', stop);
   }).catch((e) => { console.error('Could not start: database connection failed.', e.message); process.exit(1); });
 }
 

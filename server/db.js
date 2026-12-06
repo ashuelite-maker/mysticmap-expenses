@@ -16,7 +16,15 @@ async function connect() {
     types.setTypeParser(1700, (v) => Number(v)); // numeric -> number
     const url = process.env.DATABASE_URL;
     const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
-    const pool = new Pool({ connectionString: url, max: 5, ssl: local || /sslmode=disable/.test(url) ? false : { rejectUnauthorized: false } });
+    // Connections per server instance. With Neon, use the "pooled" connection string (host contains -pooler),
+    // so many instances can share the database's connection limit.
+    const pool = new Pool({
+      connectionString: url,
+      max: Number(process.env.DB_POOL_MAX || 10),
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 15000, // a sleeping free Neon database can take a few seconds to wake
+      ssl: local || /sslmode=disable/.test(url) ? false : { rejectUnauthorized: false },
+    });
     pool.on('error', (e) => console.error('[db] idle client error', e.message));
     const run = (c) => async (sql, params = []) => (await c.query(sql, params)).rows;
     driver = {
@@ -34,6 +42,17 @@ async function connect() {
           await client.query('ROLLBACK').catch(() => {});
           throw e;
         } finally { client.release(); }
+      },
+      // Run fn while holding a database-wide lock, so several instances starting at once don't race on setup
+      async withLock(fn) {
+        const client = await pool.connect();
+        try {
+          await client.query('SELECT pg_advisory_lock(472911)');
+          return await fn();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock(472911)').catch(() => {});
+          client.release();
+        }
       },
       close: () => pool.end(),
     };
@@ -57,6 +76,7 @@ async function connect() {
         chain = p.catch(() => {});
         return p;
       },
+      withLock: (fn) => fn(),
       close: () => pg.close(),
     };
   }
@@ -138,6 +158,8 @@ CREATE TABLE IF NOT EXISTS expenses (
 );
 CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id);
 CREATE INDEX IF NOT EXISTS idx_expenses_status ON expenses(status);
+CREATE INDEX IF NOT EXISTS idx_expenses_user_date ON expenses(user_id, expense_date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date DESC, id DESC);
 
 -- Receipt images and PDFs: in the database (data), or in object storage (storage_key) when S3_BUCKET is set
 CREATE TABLE IF NOT EXISTS receipts (
@@ -168,6 +190,9 @@ CREATE TABLE IF NOT EXISTS expense_approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_expense ON expense_approvals(expense_id);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON expense_approvals(status);
+CREATE INDEX IF NOT EXISTS idx_approvals_pending_user ON expense_approvals(approver_user_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_approvals_pending_role ON expense_approvals(approver_role) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_approvals_acted_by ON expense_approvals(acted_by, acted_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit_log (
   id SERIAL PRIMARY KEY,
@@ -177,19 +202,32 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_audit_expense ON audit_log(expense_id);
+CREATE INDEX IF NOT EXISTS idx_users_manager ON users(manager_id);
+
+-- Sign-in throttle, kept in the database so it works across several server instances
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `;
 
-// Small in-memory cache for settings, which are read on most requests
-const settingsCache = new Map();
+// Short-lived in-memory cache for settings, which are read on most requests.
+// Entries expire after SETTINGS_TTL_MS so that, with several server instances, a change made on one reaches the others.
+const SETTINGS_TTL_MS = Number(process.env.SETTINGS_TTL_MS || 30000);
+const settingsCache = new Map(); // key -> { value, at }
 async function getSetting(key, fallback = null, run = q) {
-  if (settingsCache.has(key)) return settingsCache.get(key);
+  const hit = settingsCache.get(key);
+  if (hit && Date.now() - hit.at < SETTINGS_TTL_MS) return hit.value ?? fallback;
   const row = (await run('SELECT value FROM settings WHERE key = $1', [key]))[0];
-  if (row) settingsCache.set(key, row.value);
+  if (row) settingsCache.set(key, { value: row.value, at: Date.now() });
   return row ? row.value : fallback;
 }
 async function setSetting(key, value, run = q) {
   await run('INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value', [key, String(value)]);
-  settingsCache.set(key, String(value));
+  settingsCache.set(key, { value: String(value), at: Date.now() });
 }
 
 async function seed() {
@@ -245,8 +283,10 @@ function ready() {
   if (!readyPromise) {
     readyPromise = (async () => {
       await connect();
-      await driver.exec(SCHEMA);
-      await seed();
+      await driver.withLock(async () => {
+        await driver.exec(SCHEMA);
+        await seed();
+      });
       console.log(`[db] connected (${driver.kind})`);
     })();
   }
