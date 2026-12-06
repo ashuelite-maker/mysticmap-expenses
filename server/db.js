@@ -9,12 +9,26 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 
 let driver; // { query(sql, params) -> rows, tx(fn) }
 
+// Accept the connection string the way it is often pasted: with quotes around it, or as Neon's "psql '...'" command.
+function cleanUrl(raw) {
+  let u = String(raw).trim();
+  const m = /^psql\s+(.+)$/i.exec(u);
+  if (m) u = m[1].trim();
+  u = u.replace(/^['"]|['"]$/g, '');
+  return u;
+}
+
+// Where we're connecting, without the password, for log messages
+function describeUrl(u) {
+  try { const x = new URL(cleanUrl(u)); return `${x.hostname}${x.pathname}`; } catch { return '(DATABASE_URL is not a valid postgresql:// address)'; }
+}
+
 async function connect() {
   if (process.env.DATABASE_URL) {
     const { Pool, types } = require('pg');
     types.setTypeParser(20, (v) => Number(v)); // int8 -> number
     types.setTypeParser(1700, (v) => Number(v)); // numeric -> number
-    const url = process.env.DATABASE_URL;
+    const url = cleanUrl(process.env.DATABASE_URL);
     const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
     // Connections per server instance. With Neon, use the "pooled" connection string (host contains -pooler),
     // so many instances can share the database's connection limit.
@@ -43,16 +57,19 @@ async function connect() {
           throw e;
         } finally { client.release(); }
       },
-      // Run fn while holding a database-wide lock, so several instances starting at once don't race on setup
-      async withLock(fn) {
+      // Run first-start setup in one transaction holding a transaction-level lock, so several instances
+      // starting at once don't race. Transaction-level (not session) locks also work through Neon's pooler.
+      async setup(fn) {
         const client = await pool.connect();
         try {
-          await client.query('SELECT pg_advisory_lock(472911)');
-          return await fn();
-        } finally {
-          await client.query('SELECT pg_advisory_unlock(472911)').catch(() => {});
-          client.release();
-        }
+          await client.query('BEGIN');
+          await client.query('SELECT pg_advisory_xact_lock(472911)');
+          await fn(run(client), (sql) => client.query(sql));
+          await client.query('COMMIT');
+        } catch (e) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw e;
+        } finally { client.release(); }
       },
       close: () => pool.end(),
     };
@@ -76,7 +93,7 @@ async function connect() {
         chain = p.catch(() => {});
         return p;
       },
-      withLock: (fn) => fn(),
+      setup: (fn) => fn(run(pg), (sql) => pg.exec(sql)),
       close: () => pg.close(),
     };
   }
@@ -230,10 +247,10 @@ async function setSetting(key, value, run = q) {
   settingsCache.set(key, { value: String(value), at: Date.now() });
 }
 
-async function seed() {
-  const { c } = await one('SELECT COUNT(*)::int AS c FROM users');
+async function seed(run) {
+  const [{ c }] = await run('SELECT COUNT(*)::int AS c FROM users');
   if (c > 0) return;
-  await tx(async (run) => {
+  {
     await setSetting('company_name', process.env.COMPANY_NAME || 'MysticMap', run);
     await setSetting('base_currency', process.env.BASE_CURRENCY || 'INR', run);
     await setSetting('enabled_currencies', 'INR,USD,EUR,GBP,AED,SGD,AUD,CAD,JPY,CHF,THB,MYR', run);
@@ -275,7 +292,7 @@ async function seed() {
       const mgr = await ins('Maya Manager', 'manager@mysticmap.com', pw, 'manager', dept.Engineering, adminId);
       await ins('Eli Employee', 'employee@mysticmap.com', pw, 'employee', dept.Engineering, mgr);
     }
-  });
+  }
 }
 
 let readyPromise;
@@ -283,10 +300,21 @@ function ready() {
   if (!readyPromise) {
     readyPromise = (async () => {
       await connect();
-      await driver.withLock(async () => {
-        await driver.exec(SCHEMA);
-        await seed();
-      });
+      // A free Neon database may be asleep: retry a few times before giving up
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await driver.setup(async (run, exec) => {
+            await exec(SCHEMA);
+            await seed(run);
+          });
+          break;
+        } catch (e) {
+          const where = process.env.DATABASE_URL ? describeUrl(process.env.DATABASE_URL) : 'built-in database';
+          console.error(`[db] setup failed (attempt ${attempt}) on ${where}: ${e.code ? e.code + ' ' : ''}${e.message}`);
+          if (attempt >= 5 || /password authentication|does not exist|invalid|syntax/i.test(e.message)) throw e;
+          await new Promise((r) => setTimeout(r, attempt * 3000));
+        }
+      }
       console.log(`[db] connected (${driver.kind})`);
     })();
   }
