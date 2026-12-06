@@ -4,6 +4,7 @@ const { q, one, tx, getSetting } = require('../db');
 const { requireRole } = require('../auth');
 const { getRate } = require('../fx');
 const approvals = require('../approvals');
+const storage = require('../storage');
 
 const router = express.Router();
 
@@ -74,10 +75,20 @@ async function parseExpenseFields(body) {
 
 async function saveReceipts(run, expenseId, files) {
   for (const f of files || []) {
-    await run('INSERT INTO receipts (expense_id, original_name, mime, size, data) VALUES ($1, $2, $3, $4, $5)',
-      [expenseId, f.originalname, f.mimetype, f.size, f.buffer]);
+    if (storage.enabled()) {
+      const key = storage.newKey(expenseId, f.originalname);
+      await storage.put(key, f.buffer, f.mimetype);
+      await run('INSERT INTO receipts (expense_id, original_name, mime, size, storage_key) VALUES ($1, $2, $3, $4, $5)',
+        [expenseId, f.originalname, f.mimetype, f.size, key]);
+    } else {
+      await run('INSERT INTO receipts (expense_id, original_name, mime, size, data) VALUES ($1, $2, $3, $4, $5)',
+        [expenseId, f.originalname, f.mimetype, f.size, f.buffer]);
+    }
   }
 }
+
+const storedKeys = async (expenseId) =>
+  (await q('SELECT storage_key FROM receipts WHERE expense_id = $1 AND storage_key IS NOT NULL', [expenseId])).map((r) => r.storage_key);
 
 const audit = (run, expenseId, userId, action, detail) =>
   run('INSERT INTO audit_log (expense_id, user_id, action, detail) VALUES ($1, $2, $3, $4)', [expenseId, userId, action, detail || null]);
@@ -201,7 +212,9 @@ router.delete('/expenses/:id', async (req, res) => {
   const e = await getExpense(Number(req.params.id));
   if (!e || e.user_id !== req.user.id) throw httpError(404, 'Expense not found');
   if (!['draft', 'rejected'].includes(e.status)) throw httpError(400, 'Only drafts or rejected expenses can be deleted');
+  const keys = await storedKeys(e.id);
   await q('DELETE FROM expenses WHERE id = $1', [e.id]);
+  await storage.remove(keys);
   res.json({ ok: true });
 });
 
@@ -239,15 +252,16 @@ router.get('/receipts/:id', async (req, res) => {
   res.setHeader('Content-Type', r.mime);
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.setHeader('Content-Disposition', `inline; filename="${(r.original_name || 'receipt').replace(/[^\w.\-]/g, '_')}"`);
-  res.send(Buffer.from(r.data));
+  res.send(r.storage_key ? await storage.get(r.storage_key) : Buffer.from(r.data));
 });
 
 router.delete('/receipts/:id', async (req, res) => {
-  const r = await one('SELECT id, expense_id FROM receipts WHERE id = $1', [Number(req.params.id)]);
+  const r = await one('SELECT id, expense_id, storage_key FROM receipts WHERE id = $1', [Number(req.params.id)]);
   const e = r && await getExpense(r.expense_id);
   if (!e || e.user_id !== req.user.id) throw httpError(404, 'Receipt not found');
   if (!['draft', 'rejected'].includes(e.status)) throw httpError(400, 'Submitted expenses cannot be changed');
   await q('DELETE FROM receipts WHERE id = $1', [r.id]);
+  await storage.remove([r.storage_key]);
   res.json({ ok: true });
 });
 

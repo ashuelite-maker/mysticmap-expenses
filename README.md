@@ -1,6 +1,10 @@
 # MysticMap Expenses
 
-Expense submission and approval app for MysticMap. It runs in any browser on phones, tablets and computers, and can be installed to the home screen like a native app (PWA).
+Expense submission and approval app for MysticMap. It has:
+
+- **Native iOS and Android apps** (in [`mobile/`](mobile/README.md), built with Expo / React Native from one codebase).
+- **A web app** that runs in any browser and can be installed to the home screen (PWA). Admins use it for setup.
+- **One backend server** (Node.js + PostgreSQL) that both apps share. It stores users, expenses, approvals and bill files.
 
 ## What it does
 
@@ -45,7 +49,7 @@ Both have free plans, and this setup needs no paid disk because everything, incl
 
 **1. Create the database on Neon**
 1. Sign up at [neon.com](https://neon.com) and create a project (pick the region closest to you, e.g. Singapore or Mumbai).
-2. On the project dashboard, click **Connect** and copy the connection string. It looks like `postgresql://user:password@ep-xxxx.aws.neon.tech/neondb?sslmode=require`.
+2. On the project dashboard, click **Connect**, turn on **Connection pooling**, and copy the connection string. It looks like `postgresql://user:password@ep-xxxx-pooler.aws.neon.tech/neondb?sslmode=require` (note `-pooler` in the address).
 
 **2. Deploy the app on Render**
 1. Sign up at [render.com](https://render.com) with your GitHub account.
@@ -55,21 +59,52 @@ Both have free plans, and this setup needs no paid disk because everything, incl
 
 The app creates its tables and the default approval matrix on first start.
 
+**3. (Optional, recommended) Store bill files on Cloudflare R2**
+
+By default bill photos and PDFs are saved in the database, which is simplest. To keep the database small, put them in Cloudflare R2 instead. Its free plan includes 10 GB of storage and has no download fees.
+1. In the [Cloudflare dashboard](https://dash.cloudflare.com), open **R2 Object Storage** and create a bucket (e.g. `mysticmap-bills`). Leave it private.
+2. Under **R2 → Manage API tokens**, create a token with *Object Read & Write* on that bucket. Copy the *Access Key ID*, the *Secret Access Key* and the *S3 endpoint* (`https://<account-id>.r2.cloudflarestorage.com`).
+3. In Render, open the service's **Environment** tab and add `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. Render redeploys by itself.
+
+New bills then go to R2. Bills uploaded before that stay in the database and keep working. Any S3-compatible storage works the same way (AWS S3, Backblaze B2, MinIO); set `S3_REGION` if your provider needs one.
+
 **Free plan limits to know**
 - Render's free app goes to sleep after 15 minutes without visitors. The next visit takes up to about a minute to wake it. After that it is fast.
-- Neon's free plan includes 1 GB of storage. Photos are shrunk on the phone before upload (usually 200 to 500 KB each), so that is roughly 2,000 to 4,000 receipts. Upgrade Neon or move receipts to object storage when you get close.
-- Check [Render's](https://render.com/docs/free) and [Neon's](https://neon.com/docs/introduction/free-tier) current free plan terms, since they change over time.
+- Neon's free plan includes 1 GB of storage. If bills are kept in the database, that is roughly 2,000 to 4,000 receipts (photos are shrunk on the phone to about 200 to 500 KB each). With R2 turned on, the database only holds the expense records, which take far less space.
+- Check [Render's](https://render.com/docs/free), [Neon's](https://neon.com/docs/introduction/free-tier) and [Cloudflare R2's](https://developers.cloudflare.com/r2/pricing/) current free plan terms, since they change over time.
 
 **Backups:** Neon keeps a short restore history. For your own copy, run `pg_dump "$DATABASE_URL" > backup.sql` from time to time.
+
+## Going to production (100+ people)
+
+The free setup above is for testing. The app is built so that moving to paid plans is a settings change, not a rewrite:
+
+- **Nothing is kept inside the server.** Sign-ins are tokens checked against the database, the sign-in lockout and settings live in the database, and bill files live in R2. So you can run two or more copies of the server side by side, and any copy can answer any request.
+- **Connection pooling.** Each server copy keeps up to `DB_POOL_MAX` (default 10) database connections, and Neon's pooled address shares them across copies.
+- **Indexes** cover the lists people open most: my expenses, approvals waiting for me, my past decisions and the finance view.
+- **Safe restarts.** Several copies can start at the same time (setup runs once under a database lock), and a copy finishes its requests before it shuts down.
+
+When testing is done:
+
+1. **Render:** in the service's **Settings**, change the instance type from *Free* to *Starter* or higher. Paid instances don't sleep, so the first open is instant. For extra headroom, set the instance count to 2 (any workspace) or turn on autoscaling (Pro workspace). Also change `plan: free` to `plan: starter` in `render.yaml` so the blueprint matches.
+2. **Neon:** upgrade to the *Launch* plan for more storage and compute, and turn off *scale to zero* so the database never sleeps. The connection string stays the same.
+3. **R2:** if you started without it, set it up now (step 3 above), then copy existing bills out of the database once with `npm run move-receipts` (run it on your computer with the same `DATABASE_URL` and `S3_*` values as Render). It is safe to run again.
+4. **Apps:** the phone apps only need the server address, which stays the same. If you add a custom domain on Render, update `apiUrl` in `mobile/app.json` and publish an app update.
+
+For about 100 people, one Starter instance with Neon Launch is plenty: an expense app sees a few requests per person per day, and the server handles hundreds of requests per second. Add a second instance if you want no downtime during deploys.
+
+Check current prices on [Render](https://render.com/pricing), [Neon](https://neon.com/pricing) and [Cloudflare R2](https://developers.cloudflare.com/r2/pricing/).
 
 ### Other ways to host
 
 - **Docker (any server):** `cp .env.example .env`, edit it, then `docker compose up -d --build`. Put Caddy or nginx in front for HTTPS. Without `DATABASE_URL` it uses the built-in database kept in the Docker volume.
 - The camera only works on **HTTPS** (or localhost), so always serve the app over HTTPS.
 
-## Install on phones
+## Phone apps (iOS and Android)
 
-Open the site in Safari (iPhone) or Chrome (Android) and choose *Add to Home Screen*. It opens full screen like an app.
+The native apps live in [`mobile/`](mobile/README.md). They use the same server and the same accounts as the web app. See [mobile/README.md](mobile/README.md) to try them on your phone and to publish them to the App Store and Google Play.
+
+The web app can also be installed on a phone: open the site in Safari (iPhone) or Chrome (Android) and choose *Add to Home Screen*.
 
 ## Project layout
 
@@ -79,9 +114,12 @@ server/
   db.js           Postgres schema, first-run seed, Neon or built-in PGlite connection
   approvals.js    Approval matrix: rule matching and the approval chain
   fx.js           Exchange rates (live refresh plus stored rates)
+  storage.js      Bill files: in the database, or in S3-compatible storage (Cloudflare R2)
+scripts/          move-receipts-to-storage.js: copy bills from the database to R2
   routes/         expenses, approvals and admin APIs
 public/           Web app (HTML/CSS/JS, no build step), service worker, icons
 test/             API tests (node --test)
+mobile/           iOS and Android app (Expo / React Native)
 ```
 
 ## Possible next steps
@@ -90,4 +128,4 @@ test/             API tests (node --test)
 - Read amounts and dates from the receipt photo automatically (OCR)
 - Group several bills into one trip or monthly claim
 - Sign in with Google Workspace or Microsoft 365
-- Move receipt files to object storage (S3, Cloudflare R2) if the database gets large
+- Push notifications on the phone when an expense needs your approval

@@ -32,18 +32,21 @@ async function getRate(currency) {
   return row ? row.rate_to_base : null;
 }
 
-function startAutoRefresh() {
-  const run = () => refreshRates()
-    .then((n) => console.log(`[fx] refreshed ${n} rates`))
-    .catch((e) => console.warn(`[fx] live refresh failed, keeping stored rates: ${e.message}`));
-  run();
-  setInterval(run, 6 * 60 * 60 * 1000).unref();
+// Refresh if the newest automatic rate is older than 6 hours (or rates were never fetched).
+// Every instance checks, but only one actually refreshes, since the first one makes the rates fresh again.
+async function refreshIfStale() {
+  const r = await one(`SELECT COALESCE(MAX(updated_at) FILTER (WHERE source = 'live') < now() - interval '6 hours', TRUE) AS stale
+    FROM fx_rates`);
+  if (!r || !r.stale) return 0;
+  const n = await refreshRates();
+  console.log(`[fx] refreshed ${n} rates`);
+  return n;
 }
 
-// Refresh if the newest rate is older than 6 hours. Used on wake-up for hosts that sleep.
-async function refreshIfStale() {
-  const r = await one("SELECT MAX(updated_at) < now() - interval '6 hours' AS stale FROM fx_rates WHERE source = 'live' OR source = 'seed'");
-  if (r && r.stale) refreshRates().catch(() => {});
+function startAutoRefresh() {
+  const run = () => refreshIfStale().catch((e) => console.warn(`[fx] live refresh failed, keeping stored rates: ${e.message}`));
+  run();
+  setInterval(run, 60 * 60 * 1000).unref();
 }
 
 module.exports = { refreshRates, getRate, startAutoRefresh, refreshIfStale };

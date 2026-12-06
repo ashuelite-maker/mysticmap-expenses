@@ -6,13 +6,15 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "start": "node server/index.js",
-    "dev": "node --watch server/index.js"
+    "dev": "node --watch server/index.js",
+    "move-receipts": "node scripts/move-receipts-to-storage.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
+    "aws4fetch": "^1.0.20",
     "bcryptjs": "^3.0.3",
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",

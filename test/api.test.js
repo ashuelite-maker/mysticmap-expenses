@@ -130,3 +130,14 @@ test('admin manual FX override is used for new expenses', async () => {
   assert.equal(e.base_amount, 900);
   assert.equal(e.status, 'draft');
 });
+
+test('repeated wrong passwords lock that account only, and a later correct sign-in still works after unlock', async () => {
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await call(null, '/auth/login', { body: { email: 'finance@mysticmap.com', password: 'wrong' } })).status, 401);
+  }
+  assert.equal((await call(null, '/auth/login', { body: { email: 'finance@mysticmap.com', password: 'Demo123!' } })).status, 429);
+  // Someone else on the same network can still sign in
+  assert.equal((await call(null, '/auth/login', { body: { email: 'manager@mysticmap.com', password: 'Demo123!' } })).status, 200);
+  await db.q("UPDATE login_attempts SET locked_until = now() - interval '1 second'");
+  assert.equal((await call(null, '/auth/login', { body: { email: 'finance@mysticmap.com', password: 'Demo123!' } })).status, 200);
+});

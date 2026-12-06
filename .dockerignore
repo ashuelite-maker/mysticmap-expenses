@@ -4,3 +4,4 @@ data/
 *.log
 .git
 test/
+mobile/
