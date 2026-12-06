@@ -22,6 +22,16 @@ Deploy the server first (see the main [README](../README.md): Render + Neon, bot
 
 People can also change the server address on the sign-in screen (*Change*), which is handy for testing against a server on your own computer.
 
+## Android test app: automatic, nothing to set up
+
+Every time the phone app changes on `main`, GitHub builds a fresh Android app and publishes it here:
+
+**https://github.com/ashuelite-maker/mysticmap-expenses/releases/download/android-latest/MysticMap-Expenses.apk**
+
+Open that link on an Android phone and install it. The first time, Android asks you to allow installs from your browser. A newer build installs over the old one and keeps you signed in. To build it by hand: **Actions → Android APK → Run workflow** on GitHub (takes about 15 to 25 minutes).
+
+This build is signed with the standard test key, which is fine for your team. For Google Play, build with EAS as described below. If the repository is private, the person downloading must be signed in to GitHub with access to it.
+
 ## Do it all from the browser (no installs on your computer)
 
 The repository has a ready-made GitHub Codespace: a computer in the browser with Node.js and everything installed. The free GitHub plan includes a monthly allowance of Codespace hours, which is plenty for this.
