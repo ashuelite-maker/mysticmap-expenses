@@ -32,6 +32,17 @@ Open that link on an Android phone and install it. The first time, Android asks 
 
 This build is signed with the standard test key, which is fine for your team. For Google Play, build with EAS as described below. If the repository is private, the person downloading must be signed in to GitHub with access to it.
 
+## iPhone test app: Expo Go, free
+
+Apple only installs real apps through the App Store or TestFlight (paid developer account). For free testing, the app runs inside **Expo Go**:
+
+1. Create a free account at [expo.dev](https://expo.dev/signup), then an access token at [expo.dev/settings/access-tokens](https://expo.dev/settings/access-tokens).
+2. Add it to this repository as a secret named `EXPO_TOKEN`: [Settings → Secrets → Actions → New repository secret](https://github.com/ashuelite-maker/mysticmap-expenses/settings/secrets/actions/new).
+3. On GitHub, open **Actions → iPhone preview (Expo Go) → Run workflow**. It takes a few minutes, and runs by itself whenever the phone app changes after that.
+4. Open the [iPhone test app release](https://github.com/ashuelite-maker/mysticmap-expenses/releases/tag/expo-go-preview) on a computer. Install **Expo Go** from the App Store, sign in with the same Expo account, and scan the QR code with the iPhone camera.
+
+Expo Go only opens apps owned by the account you are signed in with (or an Expo organization you belong to). To let colleagues test, create a free organization on expo.dev, add them as members, and transfer the project to it.
+
 ## Do it all from the browser (no installs on your computer)
 
 The repository has a ready-made GitHub Codespace: a computer in the browser with Node.js and everything installed. The free GitHub plan includes a monthly allowance of Codespace hours, which is plenty for this.

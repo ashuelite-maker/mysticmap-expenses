@@ -1,0 +1,112 @@
+# Publishes the app to Expo's servers so it can be opened on an iPhone (or Android) in the free Expo Go app.
+# Needs one repository secret, EXPO_TOKEN (create it at https://expo.dev/settings/access-tokens).
+# Runs when the phone app changes on main, or by hand: Actions → iPhone preview (Expo Go) → Run workflow.
+# The QR code and link are posted on the "iPhone test app (Expo Go)" release page of this repository.
+name: iPhone preview (Expo Go)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/iphone-preview.yml'
+
+concurrency:
+  group: iphone-preview
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Check for the EXPO_TOKEN secret
+        id: token
+        working-directory: .
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### EXPO_TOKEN is not set yet"
+              echo "1. Create a token at https://expo.dev/settings/access-tokens"
+              echo "2. Add it at https://github.com/${GITHUB_REPOSITORY}/settings/secrets/actions/new with the name EXPO_TOKEN"
+              echo "3. Run this workflow again (Actions → iPhone preview (Expo Go) → Run workflow)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::EXPO_TOKEN secret is missing, so nothing was published. See the job summary."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v5
+        if: steps.token.outputs.present == 'true'
+
+      - uses: actions/setup-node@v6
+        if: steps.token.outputs.present == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - uses: expo/expo-github-action@v8
+        if: steps.token.outputs.present == 'true'
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        if: steps.token.outputs.present == 'true'
+        run: |
+          npm ci
+          npx expo install expo-updates
+
+      - name: Create or link the Expo project
+        if: steps.token.outputs.present == 'true'
+        run: |
+          ACCOUNT="$(eas whoami | awk 'NR==1{print $1}')"
+          echo "Expo account: $ACCOUNT"
+          eas init --account "$ACCOUNT" --non-interactive --force
+          echo "EXPO_ACCOUNT=$ACCOUNT" >> "$GITHUB_ENV"
+
+      - name: Publish the update
+        if: steps.token.outputs.present == 'true'
+        run: |
+          eas update --branch preview --message "Build ${GITHUB_SHA::7}" --non-interactive --json > ../update.json
+          cat ../update.json
+
+      - name: Post the QR code and link
+        if: steps.token.outputs.present == 'true'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PROJECT_ID="$(node -p "require('./mobile/app.json').expo.extra.eas.projectId")"
+          GROUP_ID="$(node -p "require('./update.json')[0].group")"
+          SLUG="$(node -p "require('./mobile/app.json').expo.slug")"
+          QR="https://qr.expo.dev/eas-update?projectId=${PROJECT_ID}&groupId=${GROUP_ID}"
+          PAGE="https://expo.dev/accounts/${EXPO_ACCOUNT}/projects/${SLUG}/updates/${GROUP_ID}"
+          cat > notes.md <<NOTES
+          **Open the app on your iPhone (free, no App Store build needed)**
+
+          1. Install **Expo Go** from the App Store and sign in with the **${EXPO_ACCOUNT}** Expo account (only members of that account can open it).
+          2. Scan this QR code with the iPhone Camera app and tap the banner to open it in Expo Go:
+
+          ![QR code](${QR})
+
+          Or open the update page on expo.dev and tap **Preview**: ${PAGE}
+
+          Built from ${GITHUB_SHA::7}. A new version is published here whenever the phone app changes.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release delete expo-go-preview --yes --cleanup-tag || true
+          gh release create expo-go-preview --target "${GITHUB_SHA}" --prerelease \
+            --title "iPhone test app (Expo Go)" --notes-file notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
